@@ -1,25 +1,64 @@
 import io
-import os
 import pandas as pd
 import streamlit as st
 from google import genai
 
 # Configuración de la página
-st.set_page_config(page_title="Limpiador y Analizador de Datos", page_icon="📊", layout="wide")
+st.set_page_config(
+    page_title="Limpiador y Analizador de Datos",
+    page_icon="📊",
+    layout="wide"
+)
 
 st.title("📊 Limpiador y Analizador de Excel / CSV con IA")
-st.markdown("Sube tu archivo desordenado, aplica limpieza automática, obtén un análisis y descarga el resultado listo para usar.")
+st.markdown(
+    "Sube tu archivo desordenado, unifica fechas, mayúsculas, espacios y duplicados, "
+    "ordena tus datos y descarga el archivo listo para usar."
+)
 
 # --- BARRA LATERAL: CONFIGURACIÓN ---
 with st.sidebar:
     st.header("⚙️ Opciones de Limpieza")
+
     eliminar_filas_vacias = st.checkbox("Eliminar filas completamente vacías", value=True)
     eliminar_duplicados = st.checkbox("Eliminar filas duplicadas", value=True)
-    limpiar_espacios = st.checkbox("Quitar espacios extra en textos", value=True)
-    normalizar_columnas = st.checkbox("Normalizar nombres de columnas (minúsculas y sin espacios)", value=False)
+    limpiar_espacios = st.checkbox("Quitar espacios extra y saltos de línea en textos", value=True)
+
+    estilo_mayusculas = st.selectbox(
+        "Formato de mayúsculas en textos",
+        [
+            "No modificar",
+            "Tipo Título (Ej: Juan Pérez)",
+            "Todo minúsculas (ej: juan pérez)",
+            "TODO MAYÚSCULAS (EJ: JUAN PÉREZ)"
+        ],
+        index=1
+    )
+
+    normalizar_columnas = st.checkbox(
+        "Normalizar nombres de columnas (minúsculas y sin espacios)",
+        value=False
+    )
+
+    unificar_fechas = st.checkbox("Detectar y unificar formatos de fecha", value=True)
+    formato_fecha_salida = st.selectbox(
+        "Formato de fecha final",
+        ["%Y-%m-%d (2026-11-30)", "%d/%m/%Y (30/11/2026)", "%d-%m-%Y (30-11-2026)"],
+        disabled=not unificar_fechas
+    )
+
+    limpiar_numeros_texto = st.checkbox(
+        "Limpiar números guardados como texto (ej. '$ 1.250,50' o '1,250.50')",
+        value=False
+    )
+
     rellenar_nulos = st.selectbox(
         "¿Qué hacer con celdas vacías?",
-        ["Dejar como están (NaN)", "Rellenar textos con 'Sin dato' y números con 0", "Eliminar filas con algún dato faltante"]
+        [
+            "Dejar como están",
+            "Rellenar textos con 'Sin dato' y números con 0",
+            "Eliminar filas con algún dato faltante"
+        ]
     )
 
     st.divider()
@@ -30,46 +69,121 @@ with st.sidebar:
         help="Obtén una gratis en Google AI Studio (aistudio.google.com)"
     )
 
+
 # --- FUNCIONES AUXILIARES ---
 def cargar_archivo(archivo):
     nombre = archivo.name.lower()
     if nombre.endswith(".csv"):
-        # Intentar UTF-8 y si falla, usar Latin-1 (común en Excel en español)
         try:
-            return pd.read_csv(archivo, encoding="utf-8")
+            archivo.seek(0)
+            return pd.read_csv(archivo, encoding="utf-8", sep=None, engine="python")
         except UnicodeDecodeError:
             archivo.seek(0)
             return pd.read_csv(archivo, encoding="latin-1", sep=None, engine="python")
     elif nombre.endswith((".xlsx", ".xls")):
+        archivo.seek(0)
         return pd.read_excel(archivo)
-    return None
+    raise ValueError("Formato no soportado. Sube un archivo .csv, .xlsx o .xls.")
+
+
+def aplicar_formato_texto(valor, estilo):
+    if pd.isna(valor):
+        return valor
+    texto = str(valor)
+    if estilo == "Tipo Título (Ej: Juan Pérez)":
+        return texto.title()
+    elif estilo == "Todo minúsculas (ej: juan pérez)":
+        return texto.lower()
+    elif estilo == "TODO MAYÚSCULAS (EJ: JUAN PÉREZ)":
+        return texto.upper()
+    return texto
+
+
+def limpiar_columna_numerica(serie):
+    """Intenta convertir columnas de texto con símbolos de moneda o separadores a número."""
+    if pd.api.types.is_numeric_dtype(serie):
+        return serie, False
+
+    muestra = serie.dropna().astype(str).head(30)
+    if muestra.empty:
+        return serie, False
+
+    # Detectar si la mayoría de los valores no nulos parecen números con símbolos/separadores
+    candidatos = muestra.str.replace(r"[$€£ARSU$s\s]", "", regex=True)
+    convertidos_prueba = pd.to_numeric(
+        candidatos.str.replace(",", "", regex=False),
+        errors="coerce"
+    )
+    if convertidos_prueba.notna().mean() < 0.7:
+        return serie, False
+
+    limpia = serie.astype(str).str.replace(r"[$€£ARSU$s\s]", "", regex=True)
+
+    def parse_num(val):
+        if val in ("", "nan", "None", "NaN"):
+            return None
+        # Si tiene coma y punto, asumir que el último separador es decimal
+        if "," in val and "." in val:
+            if val.rfind(",") > val.rfind("."):
+                val = val.replace(".", "").replace(",", ".")
+            else:
+                val = val.replace(",", "")
+        elif "," in val:
+            # Si hay una sola coma y 1-2 decimales al final, tratarla como decimal
+            partes = val.split(",")
+            if len(partes) == 2 and len(partes[1]) in (1, 2):
+                val = val.replace(",", ".")
+            else:
+                val = val.replace(",", "")
+        return pd.to_numeric(val, errors="coerce")
+
+    nueva_serie = limpia.apply(parse_num)
+    if nueva_serie.notna().sum() > 0:
+        return nueva_serie, True
+    return serie, False
+
+
+def unificar_fechas_en_columna(serie, formato_str):
+    """Detecta si una columna contiene fechas y las formatea de manera uniforme."""
+    if pd.api.types.is_datetime64_any_dtype(serie):
+        fechas = serie
+    else:
+        if not (pd.api.types.is_object_dtype(serie) or pd.api.types.is_string_dtype(serie)):
+            return serie, False
+
+        muestra = serie.dropna().astype(str).str.strip().head(30)
+        if muestra.empty:
+            return serie, False
+
+        # Evitar confundir números puros cortos o códigos con fechas
+        solo_numeros = muestra.str.fullmatch(r"\d+(\.\d+)?")
+        if solo_numeros.mean() > 0.8:
+            return serie, False
+
+        # Intentar parsear fechas (dayfirst=True es muy habitual en español/latinoamérica)
+        fechas = pd.to_datetime(serie, errors="coerce", dayfirst=True)
+        # Si dayfirst=True falla mucho, probar formato estándar
+        if fechas.notna().sum() < max(2, int(len(muestra) * 0.6)):
+            fechas_alt = pd.to_datetime(serie, errors="coerce", dayfirst=False)
+            if fechas_alt.notna().sum() > fechas.notna().sum():
+                fechas = fechas_alt
+
+        if fechas.notna().sum() < max(2, int(len(muestra) * 0.6)):
+            return serie, False
+
+    codigo_formato = formato_str.split(" ")[0]
+    resultado = serie.copy().astype("object")
+    mask = fechas.notna()
+    resultado.loc[mask] = fechas.loc[mask].dt.strftime(codigo_formato)
+    return resultado, True
+
 
 def limpiar_dataframe(df):
     df_limpio = df.copy()
     registro = []
-
     filas_iniciales = len(df_limpio)
 
-    # 1. Normalizar nombres de columnas
-    if normalizar_columnas:
-        df_limpio.columns = (
-            df_limpio.columns.astype(str)
-            .str.strip()
-            .str.lower()
-            .str.replace(" ", "_", regex=False)
-        )
-        registro.append("Nombres de columnas normalizados.")
-
-    # 2. Quitar espacios extra en columnas de texto
-    if limpiar_espacios:
-        cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
-        for col in cols_texto:
-            df_limpio[col] = df_limpio[col].apply(
-                lambda x: " ".join(str(x).split()) if pd.notna(x) else x
-            )
-        registro.append("Espacios innecesarios eliminados en columnas de texto.")
-
-    # 3. Eliminar filas completamente vacías
+    # 1. Eliminar filas completamente vacías al inicio
     if eliminar_filas_vacias:
         antes = len(df_limpio)
         df_limpio = df_limpio.dropna(how="all")
@@ -77,7 +191,70 @@ def limpiar_dataframe(df):
         if eliminadas > 0:
             registro.append(f"Se eliminaron {eliminadas} filas completamente vacías.")
 
-    # 4. Eliminar duplicados
+    # 2. Normalizar nombres de columnas
+    if normalizar_columnas:
+        df_limpio.columns = (
+            df_limpio.columns.astype(str)
+            .str.strip()
+            .str.lower()
+            .str.replace(r"[^\w\s]", "", regex=True)
+            .str.replace(r"\s+", "_", regex=True)
+        )
+        registro.append("Nombres de columnas normalizados.")
+
+    # 3. Quitar espacios extra en columnas de texto
+    if limpiar_espacios:
+        cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
+        for col in cols_texto:
+            df_limpio[col] = df_limpio[col].apply(
+                lambda x: " ".join(str(x).replace("\r", " ").replace("\n", " ").split())
+                if pd.notna(x) else x
+            )
+        if len(cols_texto) > 0:
+            registro.append("Espacios innecesarios y saltos de línea eliminados en textos.")
+
+    # 4. Unificar fechas
+    if unificar_fechas:
+        cols_fecha_actualizadas = []
+        for col in df_limpio.columns:
+            nueva_col, es_fecha = unificar_fechas_en_columna(df_limpio[col], formato_fecha_salida)
+            if es_fecha:
+                df_limpio[col] = nueva_col
+                cols_fecha_actualizadas.append(str(col))
+        if cols_fecha_actualizadas:
+            registro.append(
+                f"Fechas unificadas en columnas: {', '.join(cols_fecha_actualizadas)}."
+            )
+
+    # 5. Limpiar números en texto (opcional)
+    if limpiar_numeros_texto:
+        cols_num_actualizadas = []
+        for col in df_limpio.columns:
+            # No tocar columnas ya formateadas como fecha
+            if unificar_fechas and col in cols_fecha_actualizadas:
+                continue
+            nueva_col, es_num = limpiar_columna_numerica(df_limpio[col])
+            if es_num:
+                df_limpio[col] = nueva_col
+                cols_num_actualizadas.append(str(col))
+        if cols_num_actualizadas:
+            registro.append(
+                f"Valores numéricos limpiados en columnas: {', '.join(cols_num_actualizadas)}."
+            )
+
+    # 6. Aplicar formato de mayúsculas / minúsculas a textos
+    if estilo_mayusculas != "No modificar":
+        cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
+        cols_excluir = set(cols_fecha_actualizadas) if unificar_fechas else set()
+        cols_aplicadas = []
+        for col in cols_texto:
+            if col not in cols_excluir:
+                df_limpio[col] = df_limpio[col].apply(lambda x: aplicar_formato_texto(x, estilo_mayusculas))
+                cols_aplicadas.append(str(col))
+        if cols_aplicadas:
+            registro.append(f"Formato '{estilo_mayusculas}' aplicado a textos.")
+
+    # 7. Eliminar duplicados
     if eliminar_duplicados:
         antes = len(df_limpio)
         df_limpio = df_limpio.drop_duplicates()
@@ -85,24 +262,25 @@ def limpiar_dataframe(df):
         if eliminadas > 0:
             registro.append(f"Se eliminaron {eliminadas} filas duplicadas.")
 
-    # 5. Manejo de valores nulos
+    # 8. Manejo de valores vacíos / nulos
     if rellenar_nulos == "Rellenar textos con 'Sin dato' y números con 0":
         for col in df_limpio.columns:
             if pd.api.types.is_numeric_dtype(df_limpio[col]):
                 df_limpio[col] = df_limpio[col].fillna(0)
             else:
                 df_limpio[col] = df_limpio[col].fillna("Sin dato")
-        registro.append("Valores vacíos rellenados ('Sin dato' / 0).")
+        registro.append("Celdas vacías rellenadas ('Sin dato' en texto / 0 en números).")
     elif rellenar_nulos == "Eliminar filas con algún dato faltante":
         antes = len(df_limpio)
         df_limpio = df_limpio.dropna()
         eliminadas = antes - len(df_limpio)
-        registro.append(f"Se eliminaron {eliminadas} filas incompletas.")
+        registro.append(f"Se eliminaron {eliminadas} filas con algún dato faltante.")
 
     if not registro:
-        registro.append("No se aplicaron modificaciones estructurales.")
+        registro.append("No se aplicaron cambios.")
 
-    return df_limpio, registro, filas_iniciales
+    return df_limpio.reset_index(drop=True), registro, filas_iniciales
+
 
 def convertir_a_excel(df_datos, df_resumen):
     buffer = io.BytesIO()
@@ -110,6 +288,7 @@ def convertir_a_excel(df_datos, df_resumen):
         df_datos.to_excel(writer, index=False, sheet_name="Datos_Limpios")
         df_resumen.to_excel(writer, index=True, sheet_name="Resumen_Estadistico")
     return buffer.getvalue()
+
 
 def analizar_con_ia(df, key):
     client = genai.Client(api_key=key)
@@ -119,17 +298,17 @@ def analizar_con_ia(df, key):
 
     prompt = f"""
     Eres un analista de datos experto. Analiza el siguiente resumen de un dataset ya limpio:
-    
+
     Dimensiones: {df.shape[0]} filas y {df.shape[1]} columnas.
     Tipos de datos por columna:
     {info_columnas}
-    
+
     Valores nulos restantes:
     {nulos}
-    
+
     Primeras 15 filas en formato CSV:
     {muestra}
-    
+
     Por favor entrega en español y de forma clara y concisa:
     1. De qué trata este conjunto de datos.
     2. 3 hallazgos o patrones clave que observes.
@@ -141,15 +320,15 @@ def analizar_con_ia(df, key):
     )
     return response.text
 
+
 # --- INTERFAZ PRINCIPAL ---
-archivo_subido = st.file_uploader("Sube tu archivo (.csv o .xlsx)", type=["csv", "xlsx", "xls"])
+archivo_subido = st.file_uploader("Sube tu archivo (.csv, .xlsx o .xls)", type=["csv", "xlsx", "xls"])
 
 if archivo_subido is not None:
     try:
         df_original = cargar_archivo(archivo_subido)
         df_limpio, registro_cambios, filas_orig = limpiar_dataframe(df_original)
 
-        # Opción para ordenar por una columna
         st.subheader("1. Ordenar y revisar resultados")
         col1, col2 = st.columns([2, 1])
         with col1:
@@ -158,16 +337,19 @@ if archivo_subido is not None:
                 ["(Sin ordenar)"] + list(df_limpio.columns)
             )
         with col2:
-            ascendente = st.radio("Dirección:", ["Ascendente (A-Z / 0-9)", "Descendente (Z-A / 9-0)"], horizontal=True)
+            ascendente = st.radio(
+                "Dirección:",
+                ["Ascendente (A-Z / 0-9)", "Descendente (Z-A / 9-0)"],
+                horizontal=True
+            )
 
         if columna_orden != "(Sin ordenar)":
             df_limpio = df_limpio.sort_values(
                 by=columna_orden,
                 ascending=(ascendente == "Ascendente (A-Z / 0-9)"),
                 na_position="last"
-            )
+            ).reset_index(drop=True)
 
-        # Métricas rápidas
         m1, m2, m3 = st.columns(3)
         m1.metric("Filas originales", filas_orig)
         m2.metric("Filas limpias", len(df_limpio), delta=len(df_limpio) - filas_orig)
@@ -177,17 +359,16 @@ if archivo_subido is not None:
             for paso in registro_cambios:
                 st.write(f"- {paso}")
 
-        # Pestañas de visualización
+        resumen_estadistico = df_limpio.describe(include="all").transpose()
+
         tab1, tab2, tab3 = st.tabs(["✅ Datos Limpios", "📈 Estadísticas", "🔍 Datos Originales"])
         with tab1:
             st.dataframe(df_limpio, use_container_width=True)
         with tab2:
-            resumen_estadistico = df_limpio.describe(include="all").transpose()
             st.dataframe(resumen_estadistico, use_container_width=True)
         with tab3:
             st.dataframe(df_original, use_container_width=True)
 
-        # Sección de IA
         st.subheader("2. Análisis Inteligente con IA")
         if api_key:
             if st.button("✨ Generar diagnóstico con Gemini"):
@@ -198,9 +379,11 @@ if archivo_subido is not None:
                     except Exception as e:
                         st.error(f"Error al conectar con la IA: {e}")
         else:
-            st.info("Ingresa tu API Key gratuita de Google Gemini en la barra lateral izquierda si deseas un análisis redactado por IA.")
+            st.info(
+                "Ingresa tu API Key gratuita de Google Gemini en la barra lateral izquierda "
+                "si deseas un análisis redactado por IA."
+            )
 
-        # Sección de descarga
         st.subheader("3. Descargar archivo ordenado")
         d1, d2 = st.columns(2)
         with d1:
