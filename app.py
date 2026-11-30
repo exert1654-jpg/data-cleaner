@@ -12,15 +12,25 @@ st.set_page_config(
 
 st.title("📊 Limpiador y Analizador de Excel / CSV con IA")
 st.markdown(
-    "Sube tu archivo desordenado, unifica fechas, mayúsculas, espacios y duplicados, "
-    "ordena tus datos y descarga el archivo listo para usar."
+    "Sube tu archivo desordenado, elige el tipo de estructura, limpia y ordena los datos, "
+    "y descarga el archivo listo para usar."
 )
 
 # --- BARRA LATERAL: CONFIGURACIÓN ---
 with st.sidebar:
     st.header("⚙️ Opciones de Limpieza")
 
-    eliminar_filas_vacias = st.checkbox("Eliminar filas completamente vacías", value=True)
+    modo_estructura = st.selectbox(
+        "Tipo de estructura del archivo",
+        [
+            "Tabla normal (limpieza estándar)",
+            "Matriz cruzada (Segmento / Ship Mode / Order ID)"
+        ]
+    )
+
+    es_matriz = modo_estructura == "Matriz cruzada (Segmento / Ship Mode / Order ID)"
+
+    eliminar_filas_vacias = st.checkbox("Eliminar filas completamente vacías", value=True, disabled=es_matriz)
     eliminar_duplicados = st.checkbox("Eliminar filas duplicadas", value=True)
     limpiar_espacios = st.checkbox("Quitar espacios extra y saltos de línea en textos", value=True)
 
@@ -32,24 +42,26 @@ with st.sidebar:
             "Todo minúsculas (ej: juan pérez)",
             "TODO MAYÚSCULAS (EJ: JUAN PÉREZ)"
         ],
-        index=1
+        index=0 if es_matriz else 1
     )
 
     normalizar_columnas = st.checkbox(
         "Normalizar nombres de columnas (minúsculas y sin espacios)",
-        value=False
+        value=False,
+        disabled=es_matriz
     )
 
-    unificar_fechas = st.checkbox("Detectar y unificar formatos de fecha", value=True)
+    unificar_fechas = st.checkbox("Detectar y unificar formatos de fecha", value=not es_matriz, disabled=es_matriz)
     formato_fecha_salida = st.selectbox(
         "Formato de fecha final",
         ["%Y-%m-%d (2026-11-30)", "%d/%m/%Y (30/11/2026)", "%d-%m-%Y (30-11-2026)"],
-        disabled=not unificar_fechas
+        disabled=es_matriz or (not unificar_fechas)
     )
 
     limpiar_numeros_texto = st.checkbox(
         "Limpiar números guardados como texto (ej. '$ 1.250,50' o '1,250.50')",
-        value=False
+        value=False,
+        disabled=es_matriz
     )
 
     rellenar_nulos = st.selectbox(
@@ -58,7 +70,8 @@ with st.sidebar:
             "Dejar como están",
             "Rellenar textos con 'Sin dato' y números con 0",
             "Eliminar filas con algún dato faltante"
-        ]
+        ],
+        disabled=es_matriz
     )
 
     st.divider()
@@ -71,18 +84,19 @@ with st.sidebar:
 
 
 # --- FUNCIONES AUXILIARES ---
-def cargar_archivo(archivo):
+def cargar_archivo(archivo, sin_encabezado=False):
     nombre = archivo.name.lower()
+    header_param = None if sin_encabezado else 0
     if nombre.endswith(".csv"):
         try:
             archivo.seek(0)
-            return pd.read_csv(archivo, encoding="utf-8", sep=None, engine="python")
+            return pd.read_csv(archivo, encoding="utf-8", sep=None, engine="python", header=header_param)
         except UnicodeDecodeError:
             archivo.seek(0)
-            return pd.read_csv(archivo, encoding="latin-1", sep=None, engine="python")
+            return pd.read_csv(archivo, encoding="latin-1", sep=None, engine="python", header=header_param)
     elif nombre.endswith((".xlsx", ".xls")):
         archivo.seek(0)
-        return pd.read_excel(archivo)
+        return pd.read_excel(archivo, header=header_param)
     raise ValueError("Formato no soportado. Sube un archivo .csv, .xlsx o .xls.")
 
 
@@ -99,8 +113,53 @@ def aplicar_formato_texto(valor, estilo):
     return texto
 
 
+def transformar_matriz_a_limpio(df_raw):
+    df = df_raw.copy()
+    if len(df) < 3 or len(df.columns) < 2:
+        raise ValueError("El archivo no tiene suficientes filas o columnas para el modo Matriz cruzada.")
+
+    segmentos = df.iloc[0].ffill()
+    modos_envio = df.iloc[1]
+    col_id = df.columns[0]
+
+    filas_datos = df.iloc[2:].copy()
+    filas_datos = filas_datos[filas_datos[col_id].notna()]
+    filas_datos[col_id] = filas_datos[col_id].astype(str).str.strip()
+    filas_datos = filas_datos[filas_datos[col_id].str.contains(r"^[A-Za-z]{2}-\d{4}-\d+", regex=True)]
+
+    registros = []
+    for _, fila in filas_datos.iterrows():
+        order_id = fila[col_id]
+        for idx_col in range(1, len(df.columns)):
+            col_name = df.columns[idx_col]
+            seg_val = str(segmentos.iloc[idx_col]).strip() if pd.notna(segmentos.iloc[idx_col]) else ""
+            ship_val = str(modos_envio.iloc[idx_col]).strip() if pd.notna(modos_envio.iloc[idx_col]) else ""
+
+            if (
+                "total" in seg_val.lower()
+                or "total" in str(col_name).lower()
+                or not ship_val
+                or ship_val.lower() in ("none", "nan")
+            ):
+                continue
+
+            valor_raw = fila.iloc[idx_col]
+            if pd.isna(valor_raw) or str(valor_raw).strip() == "":
+                continue
+
+            valor_num = pd.to_numeric(str(valor_raw).replace(",", "").strip(), errors="coerce")
+            if pd.notna(valor_num):
+                registros.append({
+                    "Segment": seg_val,
+                    "Ship Mode": ship_val,
+                    "OrderID": order_id,
+                    "Sales": round(float(valor_num), 4)
+                })
+
+    return pd.DataFrame(registros, columns=["Segment", "Ship Mode", "OrderID", "Sales"])
+
+
 def limpiar_columna_numerica(serie):
-    """Intenta convertir columnas de texto con símbolos de moneda o separadores a número."""
     if pd.api.types.is_numeric_dtype(serie):
         return serie, False
 
@@ -108,12 +167,8 @@ def limpiar_columna_numerica(serie):
     if muestra.empty:
         return serie, False
 
-    # Detectar si la mayoría de los valores no nulos parecen números con símbolos/separadores
     candidatos = muestra.str.replace(r"[$€£ARSU$s\s]", "", regex=True)
-    convertidos_prueba = pd.to_numeric(
-        candidatos.str.replace(",", "", regex=False),
-        errors="coerce"
-    )
+    convertidos_prueba = pd.to_numeric(candidatos.str.replace(",", "", regex=False), errors="coerce")
     if convertidos_prueba.notna().mean() < 0.7:
         return serie, False
 
@@ -122,14 +177,12 @@ def limpiar_columna_numerica(serie):
     def parse_num(val):
         if val in ("", "nan", "None", "NaN"):
             return None
-        # Si tiene coma y punto, asumir que el último separador es decimal
         if "," in val and "." in val:
             if val.rfind(",") > val.rfind("."):
                 val = val.replace(".", "").replace(",", ".")
             else:
                 val = val.replace(",", "")
         elif "," in val:
-            # Si hay una sola coma y 1-2 decimales al final, tratarla como decimal
             partes = val.split(",")
             if len(partes) == 2 and len(partes[1]) in (1, 2):
                 val = val.replace(",", ".")
@@ -144,7 +197,6 @@ def limpiar_columna_numerica(serie):
 
 
 def unificar_fechas_en_columna(serie, formato_str):
-    """Detecta si una columna contiene fechas y las formatea de manera uniforme."""
     if pd.api.types.is_datetime64_any_dtype(serie):
         fechas = serie
     else:
@@ -155,14 +207,11 @@ def unificar_fechas_en_columna(serie, formato_str):
         if muestra.empty:
             return serie, False
 
-        # Evitar confundir números puros cortos o códigos con fechas
         solo_numeros = muestra.str.fullmatch(r"\d+(\.\d+)?")
         if solo_numeros.mean() > 0.8:
             return serie, False
 
-        # Intentar parsear fechas (dayfirst=True es muy habitual en español/latinoamérica)
         fechas = pd.to_datetime(serie, errors="coerce", dayfirst=True)
-        # Si dayfirst=True falla mucho, probar formato estándar
         if fechas.notna().sum() < max(2, int(len(muestra) * 0.6)):
             fechas_alt = pd.to_datetime(serie, errors="coerce", dayfirst=False)
             if fechas_alt.notna().sum() > fechas.notna().sum():
@@ -178,31 +227,56 @@ def unificar_fechas_en_columna(serie, formato_str):
     return resultado, True
 
 
-def limpiar_dataframe(df):
-    df_limpio = df.copy()
+def limpiar_dataframe(df_original, modo_mat):
     registro = []
-    filas_iniciales = len(df_limpio)
+    filas_iniciales = len(df_original)
 
-    # 1. Eliminar filas completamente vacías al inicio
-    if eliminar_filas_vacias:
-        antes = len(df_limpio)
-        df_limpio = df_limpio.dropna(how="all")
-        eliminadas = antes - len(df_limpio)
-        if eliminadas > 0:
-            registro.append(f"Se eliminaron {eliminadas} filas completamente vacías.")
+    if modo_mat:
+        df_limpio = transformar_matriz_a_limpio(df_original)
+        registro.append("Matriz cruzada despivotada a columnas: Segment, Ship Mode, OrderID, Sales.")
+        registro.append("Columnas de totales (como * Total) y celdas vacías omitidas.")
+    else:
+        df_limpio = df_original.copy()
 
-    # 2. Normalizar nombres de columnas
-    if normalizar_columnas:
-        df_limpio.columns = (
-            df_limpio.columns.astype(str)
-            .str.strip()
-            .str.lower()
-            .str.replace(r"[^\w\s]", "", regex=True)
-            .str.replace(r"\s+", "_", regex=True)
-        )
-        registro.append("Nombres de columnas normalizados.")
+        if eliminar_filas_vacias:
+            antes = len(df_limpio)
+            df_limpio = df_limpio.dropna(how="all")
+            eliminadas = antes - len(df_limpio)
+            if eliminadas > 0:
+                registro.append(f"Se eliminaron {eliminadas} filas completamente vacías.")
 
-    # 3. Quitar espacios extra en columnas de texto
+        if normalizar_columnas:
+            df_limpio.columns = (
+                df_limpio.columns.astype(str)
+                .str.strip()
+                .str.lower()
+                .str.replace(r"[^\w\s]", "", regex=True)
+                .str.replace(r"\s+", "_", regex=True)
+            )
+            registro.append("Nombres de columnas normalizados.")
+
+        cols_fecha_actualizadas = []
+        if unificar_fechas:
+            for col in df_limpio.columns:
+                nueva_col, es_fecha = unificar_fechas_en_columna(df_limpio[col], formato_fecha_salida)
+                if es_fecha:
+                    df_limpio[col] = nueva_col
+                    cols_fecha_actualizadas.append(str(col))
+            if cols_fecha_actualizadas:
+                registro.append(f"Fechas unificadas en columnas: {', '.join(cols_fecha_actualizadas)}.")
+
+        if limpiar_numeros_texto:
+            cols_num_actualizadas = []
+            for col in df_limpio.columns:
+                if col in cols_fecha_actualizadas:
+                    continue
+                nueva_col, es_num = limpiar_columna_numerica(df_limpio[col])
+                if es_num:
+                    df_limpio[col] = nueva_col
+                    cols_num_actualizadas.append(str(col))
+            if cols_num_actualizadas:
+                registro.append(f"Valores numéricos limpiados en columnas: {', '.join(cols_num_actualizadas)}.")
+
     if limpiar_espacios:
         cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
         for col in cols_texto:
@@ -213,48 +287,17 @@ def limpiar_dataframe(df):
         if len(cols_texto) > 0:
             registro.append("Espacios innecesarios y saltos de línea eliminados en textos.")
 
-    # 4. Unificar fechas
-    if unificar_fechas:
-        cols_fecha_actualizadas = []
-        for col in df_limpio.columns:
-            nueva_col, es_fecha = unificar_fechas_en_columna(df_limpio[col], formato_fecha_salida)
-            if es_fecha:
-                df_limpio[col] = nueva_col
-                cols_fecha_actualizadas.append(str(col))
-        if cols_fecha_actualizadas:
-            registro.append(
-                f"Fechas unificadas en columnas: {', '.join(cols_fecha_actualizadas)}."
-            )
-
-    # 5. Limpiar números en texto (opcional)
-    if limpiar_numeros_texto:
-        cols_num_actualizadas = []
-        for col in df_limpio.columns:
-            # No tocar columnas ya formateadas como fecha
-            if unificar_fechas and col in cols_fecha_actualizadas:
-                continue
-            nueva_col, es_num = limpiar_columna_numerica(df_limpio[col])
-            if es_num:
-                df_limpio[col] = nueva_col
-                cols_num_actualizadas.append(str(col))
-        if cols_num_actualizadas:
-            registro.append(
-                f"Valores numéricos limpiados en columnas: {', '.join(cols_num_actualizadas)}."
-            )
-
-    # 6. Aplicar formato de mayúsculas / minúsculas a textos
     if estilo_mayusculas != "No modificar":
         cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
-        cols_excluir = set(cols_fecha_actualizadas) if unificar_fechas else set()
+        excluir = {"OrderID"} if modo_mat else set()
         cols_aplicadas = []
         for col in cols_texto:
-            if col not in cols_excluir:
+            if col not in excluir:
                 df_limpio[col] = df_limpio[col].apply(lambda x: aplicar_formato_texto(x, estilo_mayusculas))
                 cols_aplicadas.append(str(col))
         if cols_aplicadas:
-            registro.append(f"Formato '{estilo_mayusculas}' aplicado a textos.")
+            registro.append(f"Formato '{estilo_mayusculas}' aplicado a: {', '.join(cols_aplicadas)}.")
 
-    # 7. Eliminar duplicados
     if eliminar_duplicados:
         antes = len(df_limpio)
         df_limpio = df_limpio.drop_duplicates()
@@ -262,19 +305,19 @@ def limpiar_dataframe(df):
         if eliminadas > 0:
             registro.append(f"Se eliminaron {eliminadas} filas duplicadas.")
 
-    # 8. Manejo de valores vacíos / nulos
-    if rellenar_nulos == "Rellenar textos con 'Sin dato' y números con 0":
-        for col in df_limpio.columns:
-            if pd.api.types.is_numeric_dtype(df_limpio[col]):
-                df_limpio[col] = df_limpio[col].fillna(0)
-            else:
-                df_limpio[col] = df_limpio[col].fillna("Sin dato")
-        registro.append("Celdas vacías rellenadas ('Sin dato' en texto / 0 en números).")
-    elif rellenar_nulos == "Eliminar filas con algún dato faltante":
-        antes = len(df_limpio)
-        df_limpio = df_limpio.dropna()
-        eliminadas = antes - len(df_limpio)
-        registro.append(f"Se eliminaron {eliminadas} filas con algún dato faltante.")
+    if not modo_mat:
+        if rellenar_nulos == "Rellenar textos con 'Sin dato' y números con 0":
+            for col in df_limpio.columns:
+                if pd.api.types.is_numeric_dtype(df_limpio[col]):
+                    df_limpio[col] = df_limpio[col].fillna(0)
+                else:
+                    df_limpio[col] = df_limpio[col].fillna("Sin dato")
+            registro.append("Celdas vacías rellenadas ('Sin dato' en texto / 0 en números).")
+        elif rellenar_nulos == "Eliminar filas con algún dato faltante":
+            antes = len(df_limpio)
+            df_limpio = df_limpio.dropna()
+            eliminadas = antes - len(df_limpio)
+            registro.append(f"Se eliminaron {eliminadas} filas con algún dato faltante.")
 
     if not registro:
         registro.append("No se aplicaron cambios.")
@@ -326,8 +369,8 @@ archivo_subido = st.file_uploader("Sube tu archivo (.csv, .xlsx o .xls)", type=[
 
 if archivo_subido is not None:
     try:
-        df_original = cargar_archivo(archivo_subido)
-        df_limpio, registro_cambios, filas_orig = limpiar_dataframe(df_original)
+        df_original = cargar_archivo(archivo_subido, sin_encabezado=es_matriz)
+        df_limpio, registro_cambios, filas_orig = limpiar_dataframe(df_original, es_matriz)
 
         st.subheader("1. Ordenar y revisar resultados")
         col1, col2 = st.columns([2, 1])
