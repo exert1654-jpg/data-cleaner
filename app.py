@@ -12,25 +12,24 @@ st.set_page_config(
 
 st.title("📊 Limpiador y Analizador de Excel / CSV con IA")
 st.markdown(
-    "Sube tu archivo desordenado, elige el tipo de estructura, limpia y ordena los datos, "
-    "y descarga el archivo listo para usar."
+    "Sube tu archivo desordenado: la app detecta automáticamente si es una matriz cruzada "
+    "o una tabla normal, limpia y ordena los datos, y te deja descargar el archivo listo."
 )
 
 # --- BARRA LATERAL: CONFIGURACIÓN ---
 with st.sidebar:
     st.header("⚙️ Opciones de Limpieza")
 
-    modo_estructura = st.selectbox(
-        "Tipo de estructura del archivo",
+    modo_deteccion = st.selectbox(
+        "Modo de estructura",
         [
-            "Tabla normal (limpieza estándar)",
-            "Matriz cruzada (Segmento / Ship Mode / Order ID)"
+            "Detección automática (recomendado)",
+            "Forzar: Matriz cruzada (Segmento / Ship Mode / Order ID)",
+            "Forzar: Tabla normal (limpieza estándar)"
         ]
     )
 
-    es_matriz = modo_estructura == "Matriz cruzada (Segmento / Ship Mode / Order ID)"
-
-    eliminar_filas_vacias = st.checkbox("Eliminar filas completamente vacías", value=True, disabled=es_matriz)
+    eliminar_filas_vacias = st.checkbox("Eliminar filas completamente vacías", value=True)
     eliminar_duplicados = st.checkbox("Eliminar filas duplicadas", value=True)
     limpiar_espacios = st.checkbox("Quitar espacios extra y saltos de línea en textos", value=True)
 
@@ -42,26 +41,24 @@ with st.sidebar:
             "Todo minúsculas (ej: juan pérez)",
             "TODO MAYÚSCULAS (EJ: JUAN PÉREZ)"
         ],
-        index=0 if es_matriz else 1
+        index=1
     )
 
     normalizar_columnas = st.checkbox(
         "Normalizar nombres de columnas (minúsculas y sin espacios)",
-        value=False,
-        disabled=es_matriz
+        value=False
     )
 
-    unificar_fechas = st.checkbox("Detectar y unificar formatos de fecha", value=not es_matriz, disabled=es_matriz)
+    unificar_fechas = st.checkbox("Detectar y unificar formatos de fecha", value=True)
     formato_fecha_salida = st.selectbox(
         "Formato de fecha final",
         ["%Y-%m-%d (2026-11-30)", "%d/%m/%Y (30/11/2026)", "%d-%m-%Y (30-11-2026)"],
-        disabled=es_matriz or (not unificar_fechas)
+        disabled=not unificar_fechas
     )
 
     limpiar_numeros_texto = st.checkbox(
         "Limpiar números guardados como texto (ej. '$ 1.250,50' o '1,250.50')",
-        value=False,
-        disabled=es_matriz
+        value=False
     )
 
     rellenar_nulos = st.selectbox(
@@ -70,8 +67,7 @@ with st.sidebar:
             "Dejar como están",
             "Rellenar textos con 'Sin dato' y números con 0",
             "Eliminar filas con algún dato faltante"
-        ],
-        disabled=es_matriz
+        ]
     )
 
     st.divider()
@@ -84,6 +80,21 @@ with st.sidebar:
 
 
 # --- FUNCIONES AUXILIARES ---
+def leer_crudo_sin_encabezado(archivo, max_filas=15):
+    nombre = archivo.name.lower()
+    if nombre.endswith(".csv"):
+        try:
+            archivo.seek(0)
+            return pd.read_csv(archivo, encoding="utf-8", sep=None, engine="python", header=None, nrows=max_filas)
+        except UnicodeDecodeError:
+            archivo.seek(0)
+            return pd.read_csv(archivo, encoding="latin-1", sep=None, engine="python", header=None, nrows=max_filas)
+    elif nombre.endswith((".xlsx", ".xls")):
+        archivo.seek(0)
+        return pd.read_excel(archivo, header=None, nrows=max_filas)
+    raise ValueError("Formato no soportado. Sube un archivo .csv, .xlsx o .xls.")
+
+
 def cargar_archivo(archivo, sin_encabezado=False):
     nombre = archivo.name.lower()
     header_param = None if sin_encabezado else 0
@@ -98,6 +109,28 @@ def cargar_archivo(archivo, sin_encabezado=False):
         archivo.seek(0)
         return pd.read_excel(archivo, header=header_param)
     raise ValueError("Formato no soportado. Sube un archivo .csv, .xlsx o .xls.")
+
+
+def es_matriz_cruzada_automatica(archivo):
+    """Detecta si el archivo tiene estructura de matriz cruzada tipo Segment / Ship Mode / Order ID."""
+    try:
+        muestra = leer_crudo_sin_encabezado(archivo, max_filas=15)
+        if muestra.shape[0] < 4 or muestra.shape[1] < 3:
+            return False
+
+        texto_superior = " ".join(
+            muestra.iloc[:3, :].fillna("").astype(str).values.flatten()
+        ).lower()
+
+        tiene_segment_o_ship = ("segment" in texto_superior) or ("ship mode" in texto_superior)
+        tiene_total_col = "total" in " ".join(muestra.iloc[0, :].fillna("").astype(str).values).lower()
+
+        col0 = muestra.iloc[2:, 0].dropna().astype(str).str.strip()
+        tiene_order_ids = col0.str.contains(r"^[A-Za-z]{2}-\d{4}-\d+", regex=True).any()
+
+        return (tiene_segment_o_ship and tiene_order_ids) or (tiene_total_col and tiene_order_ids)
+    except Exception:
+        return False
 
 
 def aplicar_formato_texto(valor, estilo):
@@ -233,9 +266,10 @@ def limpiar_dataframe(df_original, modo_mat):
 
     if modo_mat:
         df_limpio = transformar_matriz_a_limpio(df_original)
-        registro.append("Matriz cruzada despivotada a columnas: Segment, Ship Mode, OrderID, Sales.")
+        registro.append("Estructura detectada/aplicada: Matriz cruzada -> Segment, Ship Mode, OrderID, Sales.")
         registro.append("Columnas de totales (como * Total) y celdas vacías omitidas.")
     else:
+        registro.append("Estructura detectada/aplicada: Tabla normal.")
         df_limpio = df_original.copy()
 
         if eliminar_filas_vacias:
@@ -287,14 +321,14 @@ def limpiar_dataframe(df_original, modo_mat):
         if len(cols_texto) > 0:
             registro.append("Espacios innecesarios y saltos de línea eliminados en textos.")
 
-    if estilo_mayusculas != "No modificar":
+    # En matriz cruzada respetamos el formato limpio de Segment / Ship Mode salvo que elijas otro explícito
+    aplicar_mayus = (not modo_mat) and (estilo_mayusculas != "No modificar")
+    if aplicar_mayus:
         cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
-        excluir = {"OrderID"} if modo_mat else set()
         cols_aplicadas = []
         for col in cols_texto:
-            if col not in excluir:
-                df_limpio[col] = df_limpio[col].apply(lambda x: aplicar_formato_texto(x, estilo_mayusculas))
-                cols_aplicadas.append(str(col))
+            df_limpio[col] = df_limpio[col].apply(lambda x: aplicar_formato_texto(x, estilo_mayusculas))
+            cols_aplicadas.append(str(col))
         if cols_aplicadas:
             registro.append(f"Formato '{estilo_mayusculas}' aplicado a: {', '.join(cols_aplicadas)}.")
 
@@ -369,6 +403,13 @@ archivo_subido = st.file_uploader("Sube tu archivo (.csv, .xlsx o .xls)", type=[
 
 if archivo_subido is not None:
     try:
+        if modo_deteccion == "Detección automática (recomendado)":
+            es_matriz = es_matriz_cruzada_automatica(archivo_subido)
+        elif modo_deteccion == "Forzar: Matriz cruzada (Segmento / Ship Mode / Order ID)":
+            es_matriz = True
+        else:
+            es_matriz = False
+
         df_original = cargar_archivo(archivo_subido, sin_encabezado=es_matriz)
         df_limpio, registro_cambios, filas_orig = limpiar_dataframe(df_original, es_matriz)
 
