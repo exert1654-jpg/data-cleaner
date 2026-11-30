@@ -12,8 +12,8 @@ st.set_page_config(
 
 st.title("📊 Limpiador y Analizador de Excel / CSV con IA")
 st.markdown(
-    "Sube tu archivo desordenado: la app detecta automáticamente si es una matriz cruzada "
-    "o una tabla normal, limpia y ordena los datos, y te deja descargar el archivo listo."
+    "Sube tu archivo desordenado: la app detecta la estructura automáticamente, "
+    "limpia y ordena los datos de la A a la Z, y te deja descargar el archivo listo."
 )
 
 # --- BARRA LATERAL: CONFIGURACIÓN ---
@@ -27,6 +27,12 @@ with st.sidebar:
             "Forzar: Matriz cruzada (Segmento / Ship Mode / Order ID)",
             "Forzar: Tabla normal (limpieza estándar)"
         ]
+    )
+
+    ordenar_auto_az = st.checkbox(
+        "Ordenar automáticamente de la A a la Z",
+        value=True,
+        help="Ordena en cascada por las columnas clave (o las que elijas abajo)."
     )
 
     eliminar_filas_vacias = st.checkbox("Eliminar filas completamente vacías", value=True)
@@ -112,7 +118,6 @@ def cargar_archivo(archivo, sin_encabezado=False):
 
 
 def es_matriz_cruzada_automatica(archivo):
-    """Detecta si el archivo tiene estructura de matriz cruzada tipo Segment / Ship Mode / Order ID."""
     try:
         muestra = leer_crudo_sin_encabezado(archivo, max_filas=15)
         if muestra.shape[0] < 4 or muestra.shape[1] < 3:
@@ -321,7 +326,6 @@ def limpiar_dataframe(df_original, modo_mat):
         if len(cols_texto) > 0:
             registro.append("Espacios innecesarios y saltos de línea eliminados en textos.")
 
-    # En matriz cruzada respetamos el formato limpio de Segment / Ship Mode salvo que elijas otro explícito
     aplicar_mayus = (not modo_mat) and (estilo_mayusculas != "No modificar")
     if aplicar_mayus:
         cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
@@ -414,11 +418,19 @@ if archivo_subido is not None:
         df_limpio, registro_cambios, filas_orig = limpiar_dataframe(df_original, es_matriz)
 
         st.subheader("1. Ordenar y revisar resultados")
+
+        if es_matriz:
+            cols_defecto = [c for c in ["Segment", "Ship Mode", "OrderID"] if c in df_limpio.columns]
+        else:
+            cols_texto = list(df_limpio.select_dtypes(include=["object", "string"]).columns)
+            cols_defecto = cols_texto[:2] if cols_texto else [list(df_limpio.columns)[0]]
+
         col1, col2 = st.columns([2, 1])
         with col1:
-            columna_orden = st.selectbox(
-                "Ordenar tabla por columna (opcional):",
-                ["(Sin ordenar)"] + list(df_limpio.columns)
+            columnas_orden_az = st.multiselect(
+                "Columnas para ordenar de la A a la Z (en orden de prioridad):",
+                options=list(df_limpio.columns),
+                default=cols_defecto if ordenar_auto_az else []
             )
         with col2:
             ascendente = st.radio(
@@ -427,12 +439,15 @@ if archivo_subido is not None:
                 horizontal=True
             )
 
-        if columna_orden != "(Sin ordenar)":
+        if columnas_orden_az:
             df_limpio = df_limpio.sort_values(
-                by=columna_orden,
+                by=columnas_orden_az,
                 ascending=(ascendente == "Ascendente (A-Z / 0-9)"),
                 na_position="last"
             ).reset_index(drop=True)
+            registro_cambios.append(
+                f"Ordenado ({'A-Z' if ascendente == 'Ascendente (A-Z / 0-9)' else 'Z-A'}) por: {', '.join(columnas_orden_az)}."
+            )
 
         m1, m2, m3 = st.columns(3)
         m1.metric("Filas originales", filas_orig)
