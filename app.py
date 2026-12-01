@@ -1,5 +1,7 @@
 import io
 import re
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
 import pandas as pd
 import streamlit as st
 from google import genai
@@ -11,11 +13,27 @@ st.set_page_config(
     layout="wide"
 )
 
-st.title("📊 Limpiador y Analizador de Excel / CSV con IA")
+# Estilo sutil para destacar la pestaña de Bosquejo Power BI
 st.markdown(
-    "Sube tu archivo desordenado: la app detecta automáticamente si tiene valores separados por '|', "
-    "texto concatenado en una columna, matriz cruzada o tabla normal, limpia y ordena los datos, "
-    "y te deja descargar el archivo listo."
+    """
+    <style>
+    button[data-baseweb="tab"] {
+        font-weight: 600;
+    }
+    button[data-baseweb="tab"]:nth-child(4) {
+        background-color: rgba(255, 193, 7, 0.16);
+        border: 1px solid rgba(255, 193, 7, 0.55);
+        border-radius: 8px 8px 0px 0px;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
+st.title("📊 Limpiador, Analizador y Bosquejo Power BI")
+st.markdown(
+    "Sube tu archivo desordenado: la app detecta la estructura automáticamente, "
+    "limpia y ordena los datos, y te propone un bosquejo de modelado para Power BI."
 )
 
 # --- BARRA LATERAL: CONFIGURACIÓN ---
@@ -89,7 +107,7 @@ with st.sidebar:
     )
 
 
-# --- FUNCIONES AUXILIARES ---
+# --- FUNCIONES DE LIMPIEZA ---
 def leer_crudo_sin_encabezado(archivo, max_filas=15):
     nombre = archivo.name.lower()
     if nombre.endswith(".csv"):
@@ -122,19 +140,11 @@ def cargar_archivo(archivo, sin_encabezado=False):
 
 
 def detectar_estructura_automatica(archivo):
-    """
-    Detecta entre:
-    - 'texto_concatenado': una columna con textos tipo 'Name ... Address ... Age ... Gender ...'
-    - 'matriz': tabla cruzada tipo Segment / Ship Mode / Order ID
-    - 'filas_delimitadas': tabla con múltiples valores separados por '|' en celdas
-    - 'normal': tabla tabular estándar
-    """
     try:
         muestra = leer_crudo_sin_encabezado(archivo, max_filas=15)
         if muestra.empty:
             return "normal"
 
-        # 1. Texto concatenado en una columna
         cols_no_vacias = [c for c in muestra.columns if muestra[c].notna().any()]
         if len(cols_no_vacias) == 1:
             serie = muestra[cols_no_vacias[0]].dropna().astype(str).str.strip()
@@ -145,7 +155,6 @@ def detectar_estructura_automatica(archivo):
             if len(serie) >= 2 and serie.str.contains(patron_kv).mean() >= 0.5:
                 return "texto_concatenado"
 
-        # 2. Matriz cruzada
         if muestra.shape[0] >= 4 and muestra.shape[1] >= 3:
             texto_superior = " ".join(
                 muestra.iloc[:3, :].fillna("").astype(str).values.flatten()
@@ -160,7 +169,6 @@ def detectar_estructura_automatica(archivo):
             if (tiene_segment_o_ship and tiene_order_ids) or (tiene_total_col and tiene_order_ids):
                 return "matriz"
 
-        # 3. Celdas con valores separados por '|'
         if muestra.shape[0] >= 2 and muestra.shape[1] >= 2:
             cuerpo = muestra.iloc[1:, :].fillna("").astype(str)
             con_pipe = cuerpo.apply(lambda col: col.str.contains(r"\|", regex=True).any())
@@ -186,10 +194,6 @@ def aplicar_formato_texto(valor, estilo):
 
 
 def transformar_filas_delimitadas(df_in):
-    """
-    Expande filas donde una o más columnas contienen valores separados por '|',
-    emparejando los elementos 1 a 1 por posición y conservando el resto de columnas.
-    """
     df = df_in.copy()
     cols_pipe = [
         col for col in df.columns
@@ -204,10 +208,7 @@ def transformar_filas_delimitadas(df_in):
         max_len = 1
         for col in cols_pipe:
             val = row[col]
-            if pd.isna(val):
-                partes = []
-            else:
-                partes = [p.strip() for p in str(val).split("|")]
+            partes = [] if pd.isna(val) else [p.strip() for p in str(val).split("|")]
             listas_por_col[col] = partes
             if len(partes) > max_len:
                 max_len = len(partes)
@@ -224,8 +225,6 @@ def transformar_filas_delimitadas(df_in):
 
     df_exp = pd.DataFrame(filas_expandidas, columns=df.columns)
 
-    # Convertir a numérico las columnas expandidas que representen números
-    cols_convertidas_num = []
     for col in cols_pipe:
         muestra = df_exp[col].dropna().astype(str).str.strip()
         if not muestra.empty:
@@ -236,7 +235,6 @@ def transformar_filas_delimitadas(df_in):
                     df_exp[col].astype(str).str.strip().str.replace(",", "", regex=False),
                     errors="coerce"
                 )
-                cols_convertidas_num.append(str(col))
 
     return df_exp, cols_pipe
 
@@ -265,9 +263,7 @@ def transformar_texto_concatenado_a_limpio(df_raw):
             registros.append(fila)
 
     if not registros:
-        raise ValueError(
-            "No se encontraron filas con el patrón 'Name ... Address ... Age ... Gender ...'."
-        )
+        raise ValueError("No se encontraron filas con el patrón 'Name ... Address ... Age ... Gender ...'.")
 
     return pd.DataFrame(registros, columns=["Name", "Address", "Age", "Gender"])
 
@@ -535,6 +531,221 @@ def analizar_con_ia(df, key):
     return response.text
 
 
+# --- FUNCIONES DE BOSQUEJO DE MODELADO PARA POWER BI ---
+def construir_bosquejo_power_bi(df):
+    """Analiza el DataFrame limpio y sugiere tablas Fact/Dim, relaciones y medidas DAX."""
+    total_filas = max(len(df), 1)
+    cols_metricas = []
+    cols_ids = []
+    cols_fechas = []
+    cols_dimensiones = []
+
+    for col in df.columns:
+        nombre_low = str(col).lower().strip()
+        n_unicos = int(df[col].nunique(dropna=True))
+        ratio_unicos = n_unicos / total_filas
+        es_num = pd.api.types.is_numeric_dtype(df[col])
+
+        es_id = bool(re.search(r"\b(id|orderid|order_id|codigo|código|sku|dni|cuit|uuid|key)\b", nombre_low)) or (
+            not es_num and ratio_unicos > 0.85 and total_filas > 5
+        )
+        es_fecha = bool(re.search(r"\b(fecha|date|fec|mes|año|year|periodo|período)\b", nombre_low)) or (
+            not es_num and df[col].dropna().astype(str).str.match(r"^\d{4}-\d{2}-\d{2}$").mean() > 0.7
+        )
+
+        # Edad o puntajes pequeños pueden actuar como atributo/dimensión o métrica según uso
+        if es_fecha:
+            cols_fechas.append((str(col), n_unicos))
+        elif es_id:
+            cols_ids.append((str(col), n_unicos))
+        elif es_num and nombre_low not in ("age", "edad"):
+            cols_metricas.append((str(col), n_unicos))
+        else:
+            cols_dimensiones.append((str(col), n_unicos))
+
+    # Determinar tabla principal de hechos
+    if cols_metricas or cols_ids:
+        fact_nombre = "Fact_Transacciones"
+        fact_cols = [c for c, _ in cols_ids] + [c for c, _ in cols_metricas] + [c for c, _ in cols_fechas]
+        # Si hay dimensiones de baja/media cardinalidad, proponer tablas dimensión
+        dims_sugeridas = []
+        for c, n_u in cols_dimensiones:
+            if n_u <= max(50, int(total_filas * 0.5)) or any(k in c.lower() for k in ("segment", "ship", "category", "gender", "region", "estado", "tipo")):
+                limpio_nombre = re.sub(r"[^A-Za-z0-9]+", "_", c).strip("_").title()
+                dim_tabla = f"Dim_{limpio_nombre}"
+                dims_sugeridas.append({
+                    "tabla": dim_tabla,
+                    "columna_clave": c,
+                    "valores_unicos": n_u,
+                    "relacion": f"{dim_tabla}[{c}]  ──(1 : *)──▶  {fact_nombre}[{c}]"
+                })
+                if c not in fact_cols:
+                    fact_cols.append(c)
+            else:
+                if c not in fact_cols:
+                    fact_cols.append(c)
+
+        if cols_fechas:
+            dims_sugeridas.insert(0, {
+                "tabla": "Dim_Calendario",
+                "columna_clave": "Fecha",
+                "valores_unicos": cols_fechas[0][1],
+                "relacion": f"Dim_Calendario[Fecha]  ──(1 : *)──▶  {fact_nombre}[{cols_fechas[0][0]}]"
+            })
+
+        # Mantener orden original de columnas dentro de la Fact
+        fact_cols_orden = [c for c in df.columns if str(c) in fact_cols] + [
+            c for c in fact_cols if str(c) not in [str(x) for x in df.columns]
+        ]
+
+        tablas = [{"nombre": fact_nombre, "tipo": "Hechos (Fact)", "columnas": [str(c) for c in fact_cols_orden]}]
+        for d in dims_sugeridas:
+            tablas.append({
+                "nombre": d["tabla"],
+                "tipo": "Dimensión (Dim)",
+                "columnas": [d["columna_clave"]]
+            })
+
+        relaciones = [d["relacion"] for d in dims_sugeridas]
+    else:
+        # Caso perfil/catálogo (ej. clientes con Name, Address, Age, Gender)
+        fact_nombre = None
+        tablas = [{
+            "nombre": "Dim_Clientes_Entidad",
+            "tipo": "Tabla Dimensión / Entidad",
+            "columnas": [str(c) for c in df.columns]
+        }]
+        relaciones = ["Tabla única de entidad: ideal como dimensión conectada a una tabla de hechos (ventas, pedidos, etc.)."]
+
+    # Sugerir medidas DAX básicas
+    dax_sugeridas = [f"Total Registros = COUNTROWS('{tablas[0]['nombre']}')" ]
+    for c, _ in cols_metricas[:3]:
+        nombre_medida = re.sub(r"[^A-Za-z0-9]+", " ", c).strip().title()
+        dax_sugeridas.append(f"Total {nombre_medida} = SUM('{fact_nombre or tablas[0]['nombre']}'[{c}])")
+        dax_sugeridas.append(f"Promedio {nombre_medida} = AVERAGE('{fact_nombre or tablas[0]['nombre']}'[{c}])")
+
+    return {
+        "tablas": tablas,
+        "relaciones": relaciones,
+        "dax": dax_sugeridas,
+        "metricas_detectadas": [c for c, _ in cols_metricas],
+        "ids_detectados": [c for c, _ in cols_ids],
+        "fechas_detectadas": [c for c, _ in cols_fechas],
+        "dimensiones_detectadas": [c for c, _ in cols_dimensiones]
+    }
+
+
+def generar_diagrama_modelo(bosquejo):
+    """Dibuja un mockup visual del modelo de datos en Power BI."""
+    tablas = bosquejo["tablas"]
+    fig, ax = plt.subplots(figsize=(10, max(4.2, 1.3 * len(tablas))))
+    ax.set_xlim(0, 10)
+    ax.set_ylim(0, max(5, 1.5 * len(tablas) + 1))
+    ax.axis("off")
+    fig.patch.set_facecolor("#0E1117")
+    ax.set_facecolor("#0E1117")
+
+    fact = next((t for t in tablas if "Fact" in t["tipo"]), None)
+    dims = [t for t in tablas if t != fact]
+
+    # Posicionar Fact a la derecha o centro y Dims a la izquierda
+    posiciones = {}
+    if fact:
+        fx, fy = 6.3, max(2.2, len(dims) * 0.65)
+        posiciones[fact["nombre"]] = (fx, fy, 3.3, max(1.6, 0.35 * len(fact["columnas"]) + 0.7), "#1F4E78", "#2B6CB0")
+        for idx, d in enumerate(dims):
+            dy = (len(dims) - idx) * 1.45
+            posiciones[d["nombre"]] = (0.4, dy, 3.2, 1.05, "#2D3748", "#4A5568")
+    else:
+        for idx, t in enumerate(tablas):
+            posiciones[t["nombre"]] = (2.5, 2.2 - idx * 1.5, 5.0, 1.3, "#2D3748", "#4A5568")
+
+    # Dibujar líneas de relación
+    if fact and dims:
+        fx, fy, fw, fh, _, _ = posiciones[fact["nombre"]]
+        for idx, d in enumerate(dims):
+            dx, dy, dw, dh, _, _ = posiciones[d["nombre"]]
+            start_x = dx + dw
+            start_y = dy + dh / 2
+            end_x = fx
+            end_y = fy + fh / 2
+            ax.annotate(
+                "",
+                xy=(end_x, end_y),
+                xytext=(start_x, start_y),
+                arrowprops=dict(arrowstyle="-|>", color="#F6C90E", lw=2.0)
+            )
+            ax.text(
+                (start_x + end_x) / 2,
+                (start_y + end_y) / 2 + 0.12,
+                "1 : *",
+                color="#F6C90E",
+                fontsize=9,
+                fontweight="bold",
+                ha="center"
+            )
+
+    # Dibujar cajas de tablas
+    for nombre_t, (x, y, w, h, color_hdr, color_borde) in posiciones.items():
+        t_info = next(t for t in tablas if t["nombre"] == nombre_t)
+        caja = patches.FancyBboxPatch(
+            (x, y), w, h,
+            boxstyle="round,pad=0.05,rounding_size=0.12",
+            linewidth=1.5,
+            edgecolor=color_borde,
+            facecolor="#1A202C"
+        )
+        ax.add_patch(caja)
+
+        hdr = patches.FancyBboxPatch(
+            (x, y + h - 0.42), w, 0.42,
+            boxstyle="round,pad=0.05,rounding_size=0.12",
+            linewidth=0,
+            facecolor=color_hdr
+        )
+        ax.add_patch(hdr)
+        ax.text(
+            x + w / 2, y + h - 0.21,
+            f"{nombre_t}",
+            color="white", fontsize=10, fontweight="bold", ha="center", va="center"
+        )
+
+        cuerpo_texto = "\n".join(f"• {c}" for c in t_info["columnas"][:6])
+        if len(t_info["columnas"]) > 6:
+            cuerpo_texto += f"\n• (+{len(t_info['columnas']) - 6} más)"
+        ax.text(
+            x + 0.15, y + h - 0.55,
+            cuerpo_texto,
+            color="#E2E8F0", fontsize=8.5, ha="left", va="top"
+        )
+
+    plt.tight_layout()
+    return fig
+
+
+def analizar_modelado_con_ia(df, bosquejo, key):
+    client = genai.Client(api_key=key)
+    resumen_cols = {c: str(df[c].dtype) for c in df.columns}
+    prompt = f"""
+    Eres un arquitecto de datos especialista en Power BI y modelado dimensional (Star Schema).
+    A partir de este dataset limpio ({df.shape[0]} filas, {df.shape[1]} columnas):
+    Columnas y tipos: {resumen_cols}
+    Primeras 5 filas:
+    {df.head(5).to_csv(index=False)}
+    Propuesta inicial: {bosquejo['tablas']} | Relaciones: {bosquejo['relaciones']}
+
+    Dame en español y de forma directa y práctica:
+    1. Cómo estructurar este modelo en Power BI (tablas Fact y Dim y su grano).
+    2. Qué relaciones crear y qué tener en cuenta (dirección de filtro, claves, duplicados).
+    3. 3 medidas DAX útiles y concretas para este dataset.
+    """
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+    )
+    return response.text
+
+
 # --- INTERFAZ PRINCIPAL ---
 archivo_subido = st.file_uploader("Sube tu archivo (.csv, .xlsx o .xls)", type=["csv", "xlsx", "xls"])
 
@@ -601,14 +812,63 @@ if archivo_subido is not None:
                 st.write(f"- {paso}")
 
         resumen_estadistico = df_limpio.describe(include="all").transpose()
+        bosquejo_pbi = construir_bosquejo_power_bi(df_limpio)
 
-        tab1, tab2, tab3 = st.tabs(["✅ Datos Limpios", "📈 Estadísticas", "🔍 Datos Originales"])
+        tab1, tab2, tab3, tab4 = st.tabs([
+            "✅ Datos Limpios",
+            "📈 Estadísticas",
+            "🔍 Datos Originales",
+            "📐 Bosquejo Power BI"
+        ])
+
         with tab1:
             st.dataframe(df_limpio, use_container_width=True)
+
         with tab2:
             st.dataframe(resumen_estadistico, use_container_width=True)
+
         with tab3:
             st.dataframe(df_original, use_container_width=True)
+
+        with tab4:
+            st.markdown("### 📐 Mockup y Propuesta de Modelado para Power BI")
+            st.caption(
+                "Esquema orientativo generado a partir de las columnas, tipos de dato y cardinalidad del archivo limpio."
+            )
+
+            # Diagrama visual del modelo
+            fig_modelo = generar_diagrama_modelo(bosquejo_pbi)
+            st.pyplot(fig_modelo, use_container_width=True)
+            plt.close(fig_modelo)
+
+            c_izq, c_der = st.columns(2)
+            with c_izq:
+                st.markdown("#### 🗂️ Tablas sugeridas")
+                for t in bosquejo_pbi["tablas"]:
+                    with st.expander(f"{t['nombre']} — *{t['tipo']}*", expanded=True):
+                        st.write("Columnas:", ", ".join(t["columnas"]))
+
+                st.markdown("#### 🔗 Relaciones sugeridas")
+                for rel in bosquejo_pbi["relaciones"]:
+                    st.write(f"- `{rel}`")
+
+            with c_der:
+                st.markdown("#### 🧮 Medidas DAX base sugeridas")
+                st.code("\n".join(bosquejo_pbi["dax"]), language="dax")
+
+                st.markdown("#### 💡 Checklist rápido para Power BI")
+                st.write("- Verifica que los campos numéricos no estén guardados como texto ni con `0` artificiales en promedios.")
+                st.write("- Si separas tablas dimensión en Power Query, quita duplicados (`Remove Duplicates`) en la columna clave de cada dimensión.")
+                st.write("- Usa filtro único (`Single`) desde las dimensiones hacia la tabla de hechos.")
+
+            if api_key:
+                if st.button("✨ Refinar modelado y DAX con Gemini"):
+                    with st.spinner("Diseñando recomendación de modelado para Power BI..."):
+                        try:
+                             guia_ia = analizar_modelado_con_ia(df_limpio, bosquejo_pbi, api_key)
+                            st.markdown(guia_ia)
+                        except Exception as e:
+                            st.error(f"Error al consultar Gemini: {e}")
 
         st.subheader("2. Análisis Inteligente con IA")
         if api_key:
