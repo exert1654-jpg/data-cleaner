@@ -1,4 +1,5 @@
 import io
+import re
 import pandas as pd
 import streamlit as st
 from google import genai
@@ -12,8 +13,9 @@ st.set_page_config(
 
 st.title("📊 Limpiador y Analizador de Excel / CSV con IA")
 st.markdown(
-    "Sube tu archivo desordenado: la app detecta la estructura automáticamente, "
-    "limpia y ordena los datos de la A a la Z, y te deja descargar el archivo listo."
+    "Sube tu archivo desordenado: la app detecta automáticamente si es una matriz cruzada, "
+    "texto concatenado en una columna o una tabla normal, limpia y ordena los datos, "
+    "y te deja descargar el archivo listo."
 )
 
 # --- BARRA LATERAL: CONFIGURACIÓN ---
@@ -24,6 +26,7 @@ with st.sidebar:
         "Modo de estructura",
         [
             "Detección automática (recomendado)",
+            "Forzar: Texto concatenado en una columna (Name / Address / Age / Gender)",
             "Forzar: Matriz cruzada (Segmento / Ship Mode / Order ID)",
             "Forzar: Tabla normal (limpieza estándar)"
         ]
@@ -117,25 +120,47 @@ def cargar_archivo(archivo, sin_encabezado=False):
     raise ValueError("Formato no soportado. Sube un archivo .csv, .xlsx o .xls.")
 
 
-def es_matriz_cruzada_automatica(archivo):
+def detectar_estructura_automatica(archivo):
+    """
+    Detecta entre:
+    - 'texto_concatenado': una columna con textos tipo 'Name ... Address ... Age ... Gender ...'
+    - 'matriz': tabla cruzada tipo Segment / Ship Mode / Order ID
+    - 'normal': tabla tabular estándar
+    """
     try:
         muestra = leer_crudo_sin_encabezado(archivo, max_filas=15)
-        if muestra.shape[0] < 4 or muestra.shape[1] < 3:
-            return False
+        if muestra.empty:
+            return "normal"
 
-        texto_superior = " ".join(
-            muestra.iloc[:3, :].fillna("").astype(str).values.flatten()
-        ).lower()
+        # 1. Revisar si es texto concatenado en una columna (o pocas columnas con 1 dominante)
+        cols_no_vacias = [c for c in muestra.columns if muestra[c].notna().any()]
+        if len(cols_no_vacias) == 1:
+            serie = muestra[cols_no_vacias[0]].dropna().astype(str).str.strip()
+            patron_kv = re.compile(
+                r"\bName\b.+\bAddress\b.+\bAge\b.+\bGender\b",
+                re.IGNORECASE
+            )
+            if len(serie) >= 2 and serie.str.contains(patron_kv).mean() >= 0.5:
+                return "texto_concatenado"
 
-        tiene_segment_o_ship = ("segment" in texto_superior) or ("ship mode" in texto_superior)
-        tiene_total_col = "total" in " ".join(muestra.iloc[0, :].fillna("").astype(str).values).lower()
+        # 2. Revisar si es matriz cruzada
+        if muestra.shape[0] >= 4 and muestra.shape[1] >= 3:
+            texto_superior = " ".join(
+                muestra.iloc[:3, :].fillna("").astype(str).values.flatten()
+            ).lower()
 
-        col0 = muestra.iloc[2:, 0].dropna().astype(str).str.strip()
-        tiene_order_ids = col0.str.contains(r"^[A-Za-z]{2}-\d{4}-\d+", regex=True).any()
+            tiene_segment_o_ship = ("segment" in texto_superior) or ("ship mode" in texto_superior)
+            tiene_total_col = "total" in " ".join(muestra.iloc[0, :].fillna("").astype(str).values).lower()
 
-        return (tiene_segment_o_ship and tiene_order_ids) or (tiene_total_col and tiene_order_ids)
+            col0 = muestra.iloc[2:, 0].dropna().astype(str).str.strip()
+            tiene_order_ids = col0.str.contains(r"^[A-Za-z]{2}-\d{4}-\d+", regex=True).any()
+
+            if (tiene_segment_o_ship and tiene_order_ids) or (tiene_total_col and tiene_order_ids):
+                return "matriz"
+
+        return "normal"
     except Exception:
-        return False
+        return "normal"
 
 
 def aplicar_formato_texto(valor, estilo):
@@ -149,6 +174,38 @@ def aplicar_formato_texto(valor, estilo):
     elif estilo == "TODO MAYÚSCULAS (EJ: JUAN PÉREZ)":
         return texto.upper()
     return texto
+
+
+def transformar_texto_concatenado_a_limpio(df_raw):
+    """Separa filas tipo 'Name ... Address ... Age ... Gender ...' en columnas limpias."""
+    cols_no_vacias = [c for c in df_raw.columns if df_raw[c].notna().any()]
+    if not cols_no_vacias:
+        raise ValueError("El archivo está vacío.")
+
+    serie = df_raw[cols_no_vacias[0]].dropna().astype(str)
+    patron = re.compile(
+        r"Name\s+(?P<Name>.*?)\s+Address\s+(?P<Address>.*?)\s+Age\s+(?P<Age>\d+)\s+Gender\s+(?P<Gender>\S+)",
+        re.IGNORECASE
+    )
+
+    registros = []
+    for texto in serie:
+        texto_limpio = " ".join(texto.split())
+        match = patron.search(texto_limpio)
+        if match:
+            fila = match.groupdict()
+            fila["Name"] = fila["Name"].strip()
+            fila["Address"] = fila["Address"].strip()
+            fila["Age"] = int(fila["Age"])
+            fila["Gender"] = fila["Gender"].strip()
+            registros.append(fila)
+
+    if not registros:
+        raise ValueError(
+            "No se encontraron filas con el patrón 'Name ... Address ... Age ... Gender ...'."
+        )
+
+    return pd.DataFrame(registros, columns=["Name", "Address", "Age", "Gender"])
 
 
 def transformar_matriz_a_limpio(df_raw):
@@ -265,11 +322,14 @@ def unificar_fechas_en_columna(serie, formato_str):
     return resultado, True
 
 
-def limpiar_dataframe(df_original, modo_mat):
+def limpiar_dataframe(df_original, tipo_estructura):
     registro = []
     filas_iniciales = len(df_original)
 
-    if modo_mat:
+    if tipo_estructura == "texto_concatenado":
+        df_limpio = transformar_texto_concatenado_a_limpio(df_original)
+        registro.append("Estructura detectada/aplicada: Texto concatenado -> columnas Name, Address, Age, Gender.")
+    elif tipo_estructura == "matriz":
         df_limpio = transformar_matriz_a_limpio(df_original)
         registro.append("Estructura detectada/aplicada: Matriz cruzada -> Segment, Ship Mode, OrderID, Sales.")
         registro.append("Columnas de totales (como * Total) y celdas vacías omitidas.")
@@ -326,8 +386,8 @@ def limpiar_dataframe(df_original, modo_mat):
         if len(cols_texto) > 0:
             registro.append("Espacios innecesarios y saltos de línea eliminados en textos.")
 
-    aplicar_mayus = (not modo_mat) and (estilo_mayusculas != "No modificar")
-    if aplicar_mayus:
+    # Solo aplicar cambio de mayúsculas en tablas normales para no alterar siglas de direcciones/códigos
+    if tipo_estructura == "normal" and estilo_mayusculas != "No modificar":
         cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
         cols_aplicadas = []
         for col in cols_texto:
@@ -343,7 +403,7 @@ def limpiar_dataframe(df_original, modo_mat):
         if eliminadas > 0:
             registro.append(f"Se eliminaron {eliminadas} filas duplicadas.")
 
-    if not modo_mat:
+    if tipo_estructura == "normal":
         if rellenar_nulos == "Rellenar textos con 'Sin dato' y números con 0":
             for col in df_limpio.columns:
                 if pd.api.types.is_numeric_dtype(df_limpio[col]):
@@ -408,19 +468,24 @@ archivo_subido = st.file_uploader("Sube tu archivo (.csv, .xlsx o .xls)", type=[
 if archivo_subido is not None:
     try:
         if modo_deteccion == "Detección automática (recomendado)":
-            es_matriz = es_matriz_cruzada_automatica(archivo_subido)
+            tipo_estructura = detectar_estructura_automatica(archivo_subido)
+        elif modo_deteccion == "Forzar: Texto concatenado en una columna (Name / Address / Age / Gender)":
+            tipo_estructura = "texto_concatenado"
         elif modo_deteccion == "Forzar: Matriz cruzada (Segmento / Ship Mode / Order ID)":
-            es_matriz = True
+            tipo_estructura = "matriz"
         else:
-            es_matriz = False
+            tipo_estructura = "normal"
 
-        df_original = cargar_archivo(archivo_subido, sin_encabezado=es_matriz)
-        df_limpio, registro_cambios, filas_orig = limpiar_dataframe(df_original, es_matriz)
+        sin_encabezado = tipo_estructura in ("matriz", "texto_concatenado")
+        df_original = cargar_archivo(archivo_subido, sin_encabezado=sin_encabezado)
+        df_limpio, registro_cambios, filas_orig = limpiar_dataframe(df_original, tipo_estructura)
 
         st.subheader("1. Ordenar y revisar resultados")
 
-        if es_matriz:
+        if tipo_estructura == "matriz":
             cols_defecto = [c for c in ["Segment", "Ship Mode", "OrderID"] if c in df_limpio.columns]
+        elif tipo_estructura == "texto_concatenado":
+            cols_defecto = ["Name"] if "Name" in df_limpio.columns else []
         else:
             cols_texto = list(df_limpio.select_dtypes(include=["object", "string"]).columns)
             cols_defecto = cols_texto[:2] if cols_texto else [list(df_limpio.columns)[0]]
