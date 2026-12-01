@@ -13,8 +13,8 @@ st.set_page_config(
 
 st.title("📊 Limpiador y Analizador de Excel / CSV con IA")
 st.markdown(
-    "Sube tu archivo desordenado: la app detecta automáticamente si es una matriz cruzada, "
-    "texto concatenado en una columna o una tabla normal, limpia y ordena los datos, "
+    "Sube tu archivo desordenado: la app detecta automáticamente si tiene valores separados por '|', "
+    "texto concatenado en una columna, matriz cruzada o tabla normal, limpia y ordena los datos, "
     "y te deja descargar el archivo listo."
 )
 
@@ -26,6 +26,7 @@ with st.sidebar:
         "Modo de estructura",
         [
             "Detección automática (recomendado)",
+            "Forzar: Valores separados por '|' en celdas (ej. Category / Amount)",
             "Forzar: Texto concatenado en una columna (Name / Address / Age / Gender)",
             "Forzar: Matriz cruzada (Segmento / Ship Mode / Order ID)",
             "Forzar: Tabla normal (limpieza estándar)"
@@ -35,7 +36,7 @@ with st.sidebar:
     ordenar_auto_az = st.checkbox(
         "Ordenar automáticamente de la A a la Z",
         value=True,
-        help="Ordena en cascada por las columnas clave (o las que elijas abajo)."
+        help="Desmárcalo si prefieres mantener el orden original de las filas/facturas."
     )
 
     eliminar_filas_vacias = st.checkbox("Eliminar filas completamente vacías", value=True)
@@ -125,6 +126,7 @@ def detectar_estructura_automatica(archivo):
     Detecta entre:
     - 'texto_concatenado': una columna con textos tipo 'Name ... Address ... Age ... Gender ...'
     - 'matriz': tabla cruzada tipo Segment / Ship Mode / Order ID
+    - 'filas_delimitadas': tabla con múltiples valores separados por '|' en celdas
     - 'normal': tabla tabular estándar
     """
     try:
@@ -132,7 +134,7 @@ def detectar_estructura_automatica(archivo):
         if muestra.empty:
             return "normal"
 
-        # 1. Revisar si es texto concatenado en una columna (o pocas columnas con 1 dominante)
+        # 1. Texto concatenado en una columna
         cols_no_vacias = [c for c in muestra.columns if muestra[c].notna().any()]
         if len(cols_no_vacias) == 1:
             serie = muestra[cols_no_vacias[0]].dropna().astype(str).str.strip()
@@ -143,7 +145,7 @@ def detectar_estructura_automatica(archivo):
             if len(serie) >= 2 and serie.str.contains(patron_kv).mean() >= 0.5:
                 return "texto_concatenado"
 
-        # 2. Revisar si es matriz cruzada
+        # 2. Matriz cruzada
         if muestra.shape[0] >= 4 and muestra.shape[1] >= 3:
             texto_superior = " ".join(
                 muestra.iloc[:3, :].fillna("").astype(str).values.flatten()
@@ -157,6 +159,13 @@ def detectar_estructura_automatica(archivo):
 
             if (tiene_segment_o_ship and tiene_order_ids) or (tiene_total_col and tiene_order_ids):
                 return "matriz"
+
+        # 3. Celdas con valores separados por '|'
+        if muestra.shape[0] >= 2 and muestra.shape[1] >= 2:
+            cuerpo = muestra.iloc[1:, :].fillna("").astype(str)
+            con_pipe = cuerpo.apply(lambda col: col.str.contains(r"\|", regex=True).any())
+            if con_pipe.sum() >= 1:
+                return "filas_delimitadas"
 
         return "normal"
     except Exception:
@@ -176,8 +185,63 @@ def aplicar_formato_texto(valor, estilo):
     return texto
 
 
+def transformar_filas_delimitadas(df_in):
+    """
+    Expande filas donde una o más columnas contienen valores separados por '|',
+    emparejando los elementos 1 a 1 por posición y conservando el resto de columnas.
+    """
+    df = df_in.copy()
+    cols_pipe = [
+        col for col in df.columns
+        if df[col].dropna().astype(str).str.contains(r"\|", regex=True).any()
+    ]
+    if not cols_pipe:
+        return df, []
+
+    filas_expandidas = []
+    for _, row in df.iterrows():
+        listas_por_col = {}
+        max_len = 1
+        for col in cols_pipe:
+            val = row[col]
+            if pd.isna(val):
+                partes = []
+            else:
+                partes = [p.strip() for p in str(val).split("|")]
+            listas_por_col[col] = partes
+            if len(partes) > max_len:
+                max_len = len(partes)
+
+        for i in range(max_len):
+            nueva_fila = {}
+            for col in df.columns:
+                if col in cols_pipe:
+                    partes = listas_por_col[col]
+                    nueva_fila[col] = partes[i] if i < len(partes) else None
+                else:
+                    nueva_fila[col] = row[col]
+            filas_expandidas.append(nueva_fila)
+
+    df_exp = pd.DataFrame(filas_expandidas, columns=df.columns)
+
+    # Convertir a numérico las columnas expandidas que representen números
+    cols_convertidas_num = []
+    for col in cols_pipe:
+        muestra = df_exp[col].dropna().astype(str).str.strip()
+        if not muestra.empty:
+            limpios_num = muestra.str.replace(",", "", regex=False)
+            num_serie = pd.to_numeric(limpios_num, errors="coerce")
+            if num_serie.notna().mean() >= 0.8:
+                df_exp[col] = pd.to_numeric(
+                    df_exp[col].astype(str).str.strip().str.replace(",", "", regex=False),
+                    errors="coerce"
+                )
+                cols_convertidas_num.append(str(col))
+
+    return df_exp, cols_pipe
+
+
 def transformar_texto_concatenado_a_limpio(df_raw):
-    """Separa filas tipo 'Name ... Address ... Age ... Gender ...' en columnas limpias."""
     cols_no_vacias = [c for c in df_raw.columns if df_raw[c].notna().any()]
     if not cols_no_vacias:
         raise ValueError("El archivo está vacío.")
@@ -334,7 +398,6 @@ def limpiar_dataframe(df_original, tipo_estructura):
         registro.append("Estructura detectada/aplicada: Matriz cruzada -> Segment, Ship Mode, OrderID, Sales.")
         registro.append("Columnas de totales (como * Total) y celdas vacías omitidas.")
     else:
-        registro.append("Estructura detectada/aplicada: Tabla normal.")
         df_limpio = df_original.copy()
 
         if eliminar_filas_vacias:
@@ -343,6 +406,17 @@ def limpiar_dataframe(df_original, tipo_estructura):
             eliminadas = antes - len(df_limpio)
             if eliminadas > 0:
                 registro.append(f"Se eliminaron {eliminadas} filas completamente vacías.")
+
+        if tipo_estructura == "filas_delimitadas":
+            df_limpio, cols_pipe = transformar_filas_delimitadas(df_limpio)
+            if cols_pipe:
+                registro.append(
+                    f"Estructura detectada/aplicada: Valores separados por '|' expandidos en columnas: {', '.join(str(c) for c in cols_pipe)}."
+                )
+            else:
+                registro.append("Estructura detectada/aplicada: Tabla normal.")
+        else:
+            registro.append("Estructura detectada/aplicada: Tabla normal.")
 
         if normalizar_columnas:
             df_limpio.columns = (
@@ -386,7 +460,6 @@ def limpiar_dataframe(df_original, tipo_estructura):
         if len(cols_texto) > 0:
             registro.append("Espacios innecesarios y saltos de línea eliminados en textos.")
 
-    # Solo aplicar cambio de mayúsculas en tablas normales para no alterar siglas de direcciones/códigos
     if tipo_estructura == "normal" and estilo_mayusculas != "No modificar":
         cols_texto = df_limpio.select_dtypes(include=["object", "string"]).columns
         cols_aplicadas = []
@@ -403,7 +476,7 @@ def limpiar_dataframe(df_original, tipo_estructura):
         if eliminadas > 0:
             registro.append(f"Se eliminaron {eliminadas} filas duplicadas.")
 
-    if tipo_estructura == "normal":
+    if tipo_estructura not in ("matriz", "texto_concatenado"):
         if rellenar_nulos == "Rellenar textos con 'Sin dato' y números con 0":
             for col in df_limpio.columns:
                 if pd.api.types.is_numeric_dtype(df_limpio[col]):
@@ -469,6 +542,8 @@ if archivo_subido is not None:
     try:
         if modo_deteccion == "Detección automática (recomendado)":
             tipo_estructura = detectar_estructura_automatica(archivo_subido)
+        elif modo_deteccion == "Forzar: Valores separados por '|' en celdas (ej. Category / Amount)":
+            tipo_estructura = "filas_delimitadas"
         elif modo_deteccion == "Forzar: Texto concatenado en una columna (Name / Address / Age / Gender)":
             tipo_estructura = "texto_concatenado"
         elif modo_deteccion == "Forzar: Matriz cruzada (Segmento / Ship Mode / Order ID)":
@@ -486,6 +561,8 @@ if archivo_subido is not None:
             cols_defecto = [c for c in ["Segment", "Ship Mode", "OrderID"] if c in df_limpio.columns]
         elif tipo_estructura == "texto_concatenado":
             cols_defecto = ["Name"] if "Name" in df_limpio.columns else []
+        elif tipo_estructura == "filas_delimitadas":
+            cols_defecto = []
         else:
             cols_texto = list(df_limpio.select_dtypes(include=["object", "string"]).columns)
             cols_defecto = cols_texto[:2] if cols_texto else [list(df_limpio.columns)[0]]
