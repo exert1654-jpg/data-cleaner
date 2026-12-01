@@ -533,7 +533,6 @@ def analizar_con_ia(df, key):
 
 # --- FUNCIONES DE BOSQUEJO DE MODELADO PARA POWER BI ---
 def construir_bosquejo_power_bi(df):
-    """Analiza el DataFrame limpio y sugiere tablas Fact/Dim, relaciones y medidas DAX."""
     total_filas = max(len(df), 1)
     cols_metricas = []
     cols_ids = []
@@ -553,7 +552,6 @@ def construir_bosquejo_power_bi(df):
             not es_num and df[col].dropna().astype(str).str.match(r"^\d{4}-\d{2}-\d{2}$").mean() > 0.7
         )
 
-        # Edad o puntajes pequeños pueden actuar como atributo/dimensión o métrica según uso
         if es_fecha:
             cols_fechas.append((str(col), n_unicos))
         elif es_id:
@@ -563,11 +561,9 @@ def construir_bosquejo_power_bi(df):
         else:
             cols_dimensiones.append((str(col), n_unicos))
 
-    # Determinar tabla principal de hechos
     if cols_metricas or cols_ids:
         fact_nombre = "Fact_Transacciones"
         fact_cols = [c for c, _ in cols_ids] + [c for c, _ in cols_metricas] + [c for c, _ in cols_fechas]
-        # Si hay dimensiones de baja/media cardinalidad, proponer tablas dimensión
         dims_sugeridas = []
         for c, n_u in cols_dimensiones:
             if n_u <= max(50, int(total_filas * 0.5)) or any(k in c.lower() for k in ("segment", "ship", "category", "gender", "region", "estado", "tipo")):
@@ -593,7 +589,6 @@ def construir_bosquejo_power_bi(df):
                 "relacion": f"Dim_Calendario[Fecha]  ──(1 : *)──▶  {fact_nombre}[{cols_fechas[0][0]}]"
             })
 
-        # Mantener orden original de columnas dentro de la Fact
         fact_cols_orden = [c for c in df.columns if str(c) in fact_cols] + [
             c for c in fact_cols if str(c) not in [str(x) for x in df.columns]
         ]
@@ -608,7 +603,6 @@ def construir_bosquejo_power_bi(df):
 
         relaciones = [d["relacion"] for d in dims_sugeridas]
     else:
-        # Caso perfil/catálogo (ej. clientes con Name, Address, Age, Gender)
         fact_nombre = None
         tablas = [{
             "nombre": "Dim_Clientes_Entidad",
@@ -617,8 +611,7 @@ def construir_bosquejo_power_bi(df):
         }]
         relaciones = ["Tabla única de entidad: ideal como dimensión conectada a una tabla de hechos (ventas, pedidos, etc.)."]
 
-    # Sugerir medidas DAX básicas
-    dax_sugeridas = [f"Total Registros = COUNTROWS('{tablas[0]['nombre']}')" ]
+    dax_sugeridas = [f"Total Registros = COUNTROWS('{tablas[0]['nombre']}')"]
     for c, _ in cols_metricas[:3]:
         nombre_medida = re.sub(r"[^A-Za-z0-9]+", " ", c).strip().title()
         dax_sugeridas.append(f"Total {nombre_medida} = SUM('{fact_nombre or tablas[0]['nombre']}'[{c}])")
@@ -627,16 +620,11 @@ def construir_bosquejo_power_bi(df):
     return {
         "tablas": tablas,
         "relaciones": relaciones,
-        "dax": dax_sugeridas,
-        "metricas_detectadas": [c for c, _ in cols_metricas],
-        "ids_detectados": [c for c, _ in cols_ids],
-        "fechas_detectadas": [c for c, _ in cols_fechas],
-        "dimensiones_detectadas": [c for c, _ in cols_dimensiones]
+        "dax": dax_sugeridas
     }
 
 
 def generar_diagrama_modelo(bosquejo):
-    """Dibuja un mockup visual del modelo de datos en Power BI."""
     tablas = bosquejo["tablas"]
     fig, ax = plt.subplots(figsize=(10, max(4.2, 1.3 * len(tablas))))
     ax.set_xlim(0, 10)
@@ -648,7 +636,6 @@ def generar_diagrama_modelo(bosquejo):
     fact = next((t for t in tablas if "Fact" in t["tipo"]), None)
     dims = [t for t in tablas if t != fact]
 
-    # Posicionar Fact a la derecha o centro y Dims a la izquierda
     posiciones = {}
     if fact:
         fx, fy = 6.3, max(2.2, len(dims) * 0.65)
@@ -660,7 +647,6 @@ def generar_diagrama_modelo(bosquejo):
         for idx, t in enumerate(tablas):
             posiciones[t["nombre"]] = (2.5, 2.2 - idx * 1.5, 5.0, 1.3, "#2D3748", "#4A5568")
 
-    # Dibujar líneas de relación
     if fact and dims:
         fx, fy, fw, fh, _, _ = posiciones[fact["nombre"]]
         for idx, d in enumerate(dims):
@@ -685,7 +671,6 @@ def generar_diagrama_modelo(bosquejo):
                 ha="center"
             )
 
-    # Dibujar cajas de tablas
     for nombre_t, (x, y, w, h, color_hdr, color_borde) in posiciones.items():
         t_info = next(t for t in tablas if t["nombre"] == nombre_t)
         caja = patches.FancyBboxPatch(
@@ -836,7 +821,6 @@ if archivo_subido is not None:
                 "Esquema orientativo generado a partir de las columnas, tipos de dato y cardinalidad del archivo limpio."
             )
 
-            # Diagrama visual del modelo
             fig_modelo = generar_diagrama_modelo(bosquejo_pbi)
             st.pyplot(fig_modelo, use_container_width=True)
             plt.close(fig_modelo)
@@ -865,7 +849,7 @@ if archivo_subido is not None:
                 if st.button("✨ Refinar modelado y DAX con Gemini"):
                     with st.spinner("Diseñando recomendación de modelado para Power BI..."):
                         try:
-                             guia_ia = analizar_modelado_con_ia(df_limpio, bosquejo_pbi, api_key)
+                            guia_ia = analizar_modelado_con_ia(df_limpio, bosquejo_pbi, api_key)
                             st.markdown(guia_ia)
                         except Exception as e:
                             st.error(f"Error al consultar Gemini: {e}")
